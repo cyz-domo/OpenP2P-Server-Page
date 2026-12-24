@@ -462,11 +462,37 @@ class Upstream:
         except Exception:
             return 0
 
-    def login(self, user: str, password: str) -> dict:
-        """登录官方控制台并返回结果与 token。"""
-        body = json.dumps({"user": user, "password": password}).encode()
+    def get_captcha(self, upstream_url: str | None = None) -> dict:
+        """向官方控制台获取图形验证码（/api/v2/captcha）。"""
+        base = (upstream_url or self.cfg["upstream"]).rstrip("/")
         req = urllib.request.Request(
-            self.cfg["upstream"] + "/api/v1/user/login",
+            base + "/api/v2/captcha",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with self.opener.open(req, timeout=15) as rsp:
+                data = json.loads(rsp.read().decode())
+            cid = data.get("id") or data.get("captchaId") or ""
+            img = data.get("image") or data.get("svg") or ""
+            if not cid or not img:
+                return {"error": -1, "detail": "官方验证码返回格式异常"}
+            return {"error": 0, "captchaId": cid, "image": img}
+        except urllib.error.HTTPError as e:
+            return {"error": e.code, "detail": _sanitize_error(e.read().decode(errors="replace"))[:200]}
+        except Exception as e:
+            return {"error": -1, "detail": _sanitize_error(str(e))}
+
+    def login(self, user: str, password: str, captcha_id: str = "", captcha_code: str = "") -> dict:
+        """登录官方控制台并返回结果与 token（适配 /api/v2/user/login 验证码）。"""
+        payload = {"user": user, "password": password}
+        if captcha_id:
+            payload["captchaId"] = captcha_id
+        if captcha_code:
+            payload["captchaCode"] = captcha_code
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(
+            self.cfg["upstream"] + "/api/v2/user/login",
             data=body,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -475,7 +501,13 @@ class Upstream:
             with self.opener.open(req, timeout=20) as rsp:
                 return json.loads(rsp.read().decode())
         except urllib.error.HTTPError as e:
-            return {"error": e.code, "detail": _sanitize_error(e.read().decode(errors="replace"))[:300]}
+            raw_err = e.read().decode(errors="replace")
+            try:
+                err_json = json.loads(raw_err)
+                detail = err_json.get("detail") or err_json.get("message") or raw_err
+            except Exception:
+                detail = raw_err
+            return {"error": e.code, "detail": _sanitize_error(str(detail))[:300]}
         except Exception as e:
             return {"error": -1, "detail": _sanitize_error(str(e))}
 
@@ -775,11 +807,41 @@ class Handler(BaseHTTPRequestHandler):
             if not _check_rate_limit(ip, 20):
                 self._json({"error": 429, "detail": "请求过于频繁"})
                 return
-            theme = "light" if "light" in (self.headers.get("X-Panel-Theme") or "") else "dark"
-            cid, svg = new_captcha(theme=theme)
+            req_data = {}
+            if raw:
+                try:
+                    req_data = json.loads(raw.decode() or "{}")
+                except json.JSONDecodeError:
+                    req_data = {}
+            mode = (req_data.get("mode") or "upstream").strip()
+            if mode == "local":
+                theme = "light" if "light" in (self.headers.get("X-Panel-Theme") or "") else "dark"
+                cid, svg = new_captcha(theme=theme)
+                self._json({
+                    "captchaId": cid,
+                    "svg": "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode(),
+                    "source": "local",
+                })
+                return
+            target_up = (req_data.get("upstream") or "").strip().rstrip("/")
+            if target_up:
+                if not target_up.startswith("http://") and not target_up.startswith("https://"):
+                    self._json({"error": -1, "detail": "官方控制台地址必须以 http:// 或 https:// 开头"}, 400)
+                    return
+                host = (urlparse(target_up).hostname or "").lower()
+                if is_private_host(host):
+                    self._json({"error": -1, "detail": f"禁止配置私有内网或云元数据地址作为上游: {host}"}, 400)
+                    return
+            cap_rsp = _upstream.get_captcha(target_up or None)
+            if cap_rsp.get("error") != 0:
+                self._json({"error": cap_rsp.get("error", -1), "detail": cap_rsp.get("detail", "获取官方验证码失败")}, 502)
+                return
             self._json({
-                "captchaId": cid,
-                "svg": "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode(),
+                "captchaId": cap_rsp["captchaId"],
+                "captcha_id": cap_rsp["captchaId"],
+                "image": cap_rsp["image"],
+                "svg": cap_rsp["image"],
+                "source": "upstream",
             })
         elif req_path == "/api/upstream" and method == "POST":
             try:
@@ -908,22 +970,26 @@ class Handler(BaseHTTPRequestHandler):
             if is_locked(ip):
                 self._json({"error": 429, "detail": "失败次数过多，账号锁定 15 分钟，请稍后再试"})
                 return
-            if not check_captcha(data.get("captchaId") or "", data.get("captcha") or ""):
-                record_fail(ip)
-                left = LOCK_THRESHOLD - _failures.get(ip, [0, 0])[0]
-                self._json({"error": -1, "detail": f"验证码错误（剩余 {max(left,0)} 次尝试机会）", "captchaFailed": True})
-                return
             user = (data.get("user") or "").strip()
             password = data.get("password") or ""
+            captcha_id = (data.get("captchaId") or data.get("captcha_id") or "").strip()
+            captcha_code = (data.get("captchaCode") or data.get("captcha") or "").strip()
             if not user or not password:
                 self._json({"error": -1, "detail": "需要用户名和密码"})
+                return
+            if not captcha_id or not captcha_code:
+                self._json({"error": -1, "detail": "请输入验证码", "captchaFailed": True})
                 return
             if data.get("upstream"):
                 new_up = data["upstream"].strip().rstrip("/")
                 if new_up.startswith("http://") or new_up.startswith("https://"):
+                    host = (urlparse(new_up).hostname or "").lower()
+                    if is_private_host(host):
+                        self._json({"error": -1, "detail": f"禁止配置私有内网或云元数据地址作为上游: {host}"}, 400)
+                        return
                     _upstream.cfg["upstream"] = new_up
                     save_config(_upstream.cfg)
-            rsp = _upstream.login(user, password)
+            rsp = _upstream.login(user, password, captcha_id, captcha_code)
             if rsp.get("error") == 0 and rsp.get("token"):
                 clear_fails(ip)
                 tok = rsp["token"]
