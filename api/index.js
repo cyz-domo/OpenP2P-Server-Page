@@ -7,7 +7,7 @@ export const config = {
   runtime: "edge",
 };
 
-const DEFAULT_UPSTREAM = "https://console.openpxp.com";
+const DEFAULT_UPSTREAM = "https://console.openp2p.cn";
 const SESSION_COOKIE_NAME = "openp2p_session";
 const SESSION_TTL = 30 * 24 * 3600; // 30天
 
@@ -614,6 +614,9 @@ export default async function handler(request) {
           headers: { Authorization: token, "Content-Type": "application/json" },
           body: "{}",
         });
+        if (profRsp.status >= 500) {
+          return jsonRsp({ error: -2, detail: `上游服务暂时不可用 (HTTP ${profRsp.status})，请检查或切换官方控制台地址` }, 502);
+        }
         const profData = await profRsp.json().catch(() => ({ error: -1 }));
         if (profData.error !== 0) {
           return jsonRsp({ error: -1, detail: "Token 无效或已失效" }, 401);
@@ -637,6 +640,9 @@ export default async function handler(request) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ user, password, captchaId: cid, captchaCode: ccode }),
         });
+        if (loginRsp.status >= 500) {
+          return jsonRsp({ error: -2, detail: `上游登录服务暂时不可用 (HTTP ${loginRsp.status})` }, 502);
+        }
         const rawText = await loginRsp.text();
         let loginData = {};
         try {
@@ -654,9 +660,12 @@ export default async function handler(request) {
           const cookie = await createSessionCookie(session);
           return jsonRsp({ error: 0, user: loginUser, token: loginData.token }, 200, { "Set-Cookie": cookie });
         }
+        const fallbackDetail = loginData.error !== undefined
+          ? `用户名、密码或验证码错误 (错误码: ${loginData.error})`
+          : "用户名、密码或验证码错误";
         return jsonRsp({
           error: loginData.error || -1,
-          detail: loginData.detail || loginData.message || "用户名、密码或验证码错误",
+          detail: loginData.detail || loginData.message || fallbackDetail,
           captchaFailed: true,
         });
       }

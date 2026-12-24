@@ -18,7 +18,7 @@ const state = {
   memApps: [],        // 当前查看成员的组网隧道明细
   profile: null,      // 含 installToken
   user: "",
-  upstream: "https://console.openpxp.com",
+  upstream: "https://console.openp2p.cn",
   accounts: [],       // 多账户列表（服务端 /api/state）
   memByNode: {},      // node -> MemApps[]（subtype=17 成员级组网隧道状态）
   ruleCtxNode: "",    // 新建规则的上下文设备（从设备卡/组网成员跳转时记录）
@@ -623,7 +623,7 @@ async function checkState() {
     }
     const st = await rsp.json();
     state.accounts = st.accounts || [];
-    state.upstream = st.upstream || "https://console.openpxp.com";
+    state.upstream = st.upstream || "https://console.openp2p.cn";
     state.hasCustomSecret = st.hasCustomSecret !== false;
     state.insecureSsl = Boolean(st.insecureSsl);
     if ($("loginUpstream")) $("loginUpstream").value = state.upstream;
