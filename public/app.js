@@ -643,20 +643,38 @@ let captchaId = "";
 document.querySelectorAll("[data-upstream]").forEach((btn) => {
   btn.addEventListener("click", () => {
     if ($("loginUpstream")) $("loginUpstream").value = btn.dataset.upstream;
+    if (loginMode === "password") reloadCaptcha();
   });
 });
+
+if ($("loginUpstream")) {
+  $("loginUpstream").addEventListener("change", () => {
+    if (loginMode === "password") reloadCaptcha();
+  });
+}
 
 async function reloadCaptcha() {
   try {
     const headers = panelHeaders({ "Content-Type": "application/json", "X-Panel-Theme": document.documentElement.dataset.theme || "dark" });
-    const rsp = await fetch(`/api/captcha?_t=${Date.now()}`, { method: "POST", headers, credentials: "same-origin", cache: "no-store" });
+    const upstream = $("loginUpstream") ? $("loginUpstream").value.trim() : "";
+    const mode = loginMode === "token" ? "local" : "upstream";
+    const rsp = await fetch(`/api/captcha?_t=${Date.now()}`, {
+      method: "POST",
+      headers,
+      credentials: "same-origin",
+      cache: "no-store",
+      body: JSON.stringify({ mode, upstream }),
+    });
     const data = await rsp.json();
     captchaId = data.captchaId || data.captcha_id || "";
-    let svgSrc = data.svg || "";
-    if (svgSrc && !svgSrc.startsWith("data:") && svgSrc.startsWith("<svg")) {
-      svgSrc = "data:image/svg+xml;utf8," + encodeURIComponent(svgSrc);
+    let imgSrc = data.image || data.svg || "";
+    if (imgSrc && !imgSrc.startsWith("data:") && imgSrc.startsWith("<svg")) {
+      imgSrc = "data:image/svg+xml;utf8," + encodeURIComponent(imgSrc);
     }
-    if ($("captchaImg")) $("captchaImg").src = svgSrc;
+    if ($("captchaImg")) {
+      $("captchaImg").src = imgSrc;
+      if (!imgSrc) $("captchaImg").alt = data.detail || "验证码加载失败";
+    }
     if ($("loginCaptcha")) $("loginCaptcha").value = "";
   } catch (e) {
     if ($("captchaImg")) $("captchaImg").alt = "验证码加载失败";
