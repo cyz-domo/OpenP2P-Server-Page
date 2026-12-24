@@ -430,15 +430,44 @@ export default async function handler(request) {
       });
     }
 
-    // 2. 验证码接口 (2分钟窗口 + 随机 Nonce)
+    // 2. 验证码接口 (密码登录透传官方 /api/v2/captcha；Token 登录使用本地验证码)
     if (pathname === "/api/captcha" && (method === "GET" || method === "POST")) {
-      const secret = getSessionSecret(env);
-      const theme = url.searchParams.get("theme") || request.headers.get("X-Panel-Theme") || "dark";
-      const code = Math.floor(1000 + Math.random() * 9000).toString();
-      const nonce = Math.random().toString(36).slice(2, 8);
-      const cid = await signData(JSON.stringify({ code, nonce, exp: Date.now() + 120000 }), secret);
-      const svg = generateCaptchaSvg(code, theme);
-      return jsonRsp({ captcha_id: cid, captchaId: cid, svg });
+      let reqBody = {};
+      if (method === "POST") {
+        try { reqBody = await request.json(); } catch {}
+      }
+      const mode = (reqBody.mode || url.searchParams.get("mode") || "upstream").trim();
+      if (mode === "local") {
+        const secret = getSessionSecret(env);
+        const theme = url.searchParams.get("theme") || request.headers.get("X-Panel-Theme") || "dark";
+        const code = Math.floor(1000 + Math.random() * 9000).toString();
+        const nonce = Math.random().toString(36).slice(2, 8);
+        const cid = await signData(JSON.stringify({ code, nonce, exp: Date.now() + 120000 }), secret);
+        const svg = generateCaptchaSvg(code, theme);
+        return jsonRsp({ captcha_id: cid, captchaId: cid, svg, source: "local" });
+      }
+      let activeUpstream = session.upstream || env.UPSTREAM_URL || DEFAULT_UPSTREAM;
+      const customUp = (reqBody.upstream || url.searchParams.get("upstream") || "").trim().replace(/\/+$/, "");
+      if (customUp) {
+        const upCheck = validateUpstreamUrl(customUp);
+        if (!upCheck.valid) return jsonRsp({ error: -1, detail: upCheck.reason }, 400);
+        activeUpstream = upCheck.url;
+      }
+      try {
+        const capRsp = await fetch(`${activeUpstream}/api/v2/captcha`, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+        });
+        const capData = await capRsp.json().catch(() => null);
+        const cid = capData && (capData.id || capData.captchaId);
+        const img = capData && (capData.image || capData.svg);
+        if (!capRsp.ok || !cid || !img) {
+          return jsonRsp({ error: -1, detail: "获取官方验证码失败" }, 502);
+        }
+        return jsonRsp({ captcha_id: cid, captchaId: cid, image: img, svg: img, source: "upstream" });
+      } catch (err) {
+        return jsonRsp({ error: -2, detail: `获取官方验证码异常: ${err.message}` }, 502);
+      }
     }
 
     // 2.1 通行密钥 (Passkey) - 获取 Challenge
@@ -554,21 +583,8 @@ export default async function handler(request) {
         return jsonRsp({ error: -1, detail: "请求格式错误" }, 400);
       }
 
-      const cid = body.captchaId || body.captcha_id;
-      const ccode = body.captcha || body.captcha_code;
-      if (cid && ccode) {
-        const verified = await verifyData(cid, secret);
-        if (!verified) return jsonRsp({ error: -1, detail: "验证码已过期或无效" }, 400);
-        try {
-          const parsed = JSON.parse(verified);
-          if (Date.now() > parsed.exp || parsed.code !== String(ccode).trim()) {
-            return jsonRsp({ error: -1, detail: "验证码错误或已失效" }, 400);
-          }
-        } catch {
-          return jsonRsp({ error: -1, detail: "验证码解析失败" }, 400);
-        }
-      }
-
+      const cid = (body.captchaId || body.captcha_id || "").trim();
+      const ccode = (body.captchaCode || body.captcha || body.captcha_code || "").trim();
       const token = (body.token || "").trim();
       const user = (body.user || "").trim();
       const password = body.password || "";
@@ -581,6 +597,18 @@ export default async function handler(request) {
       const activeUpstream = session.upstream || env.UPSTREAM_URL || DEFAULT_UPSTREAM;
 
       if (token) {
+        if (cid && ccode) {
+          const verified = await verifyData(cid, secret);
+          if (!verified) return jsonRsp({ error: -1, detail: "验证码已过期或无效" }, 400);
+          try {
+            const parsed = JSON.parse(verified);
+            if (Date.now() > parsed.exp || parsed.code !== String(ccode).trim()) {
+              return jsonRsp({ error: -1, detail: "验证码错误或已失效" }, 400);
+            }
+          } catch {
+            return jsonRsp({ error: -1, detail: "验证码解析失败" }, 400);
+          }
+        }
         const profRsp = await fetch(`${activeUpstream}/api/v1/user/profile`, {
           method: "POST",
           headers: { Authorization: token, "Content-Type": "application/json" },
@@ -601,12 +629,21 @@ export default async function handler(request) {
       }
 
       if (user && password) {
-        const loginRsp = await fetch(`${activeUpstream}/api/v1/user/login`, {
+        if (!cid || !ccode) {
+          return jsonRsp({ error: -1, detail: "请输入验证码", captchaFailed: true }, 400);
+        }
+        const loginRsp = await fetch(`${activeUpstream}/api/v2/user/login`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user, password }),
+          body: JSON.stringify({ user, password, captchaId: cid, captchaCode: ccode }),
         });
-        const loginData = await loginRsp.json().catch(() => ({ error: -1 }));
+        const rawText = await loginRsp.text();
+        let loginData = {};
+        try {
+          loginData = JSON.parse(rawText);
+        } catch {
+          loginData = { error: loginRsp.status || -1, detail: rawText };
+        }
         if (loginData.error === 0 && loginData.token) {
           const loginUser = loginData.user || user;
           const pool = (session.accounts || []).filter((a) => a.user !== loginUser);
@@ -617,7 +654,11 @@ export default async function handler(request) {
           const cookie = await createSessionCookie(session);
           return jsonRsp({ error: 0, user: loginUser, token: loginData.token }, 200, { "Set-Cookie": cookie });
         }
-        return jsonRsp({ error: loginData.error || -1, detail: loginData.detail || "用户名或密码错误" });
+        return jsonRsp({
+          error: loginData.error || -1,
+          detail: loginData.detail || loginData.message || "用户名、密码或验证码错误",
+          captchaFailed: true,
+        });
       }
 
       return jsonRsp({ error: -1, detail: "缺少凭据" }, 400);
