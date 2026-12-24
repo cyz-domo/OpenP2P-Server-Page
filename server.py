@@ -35,7 +35,7 @@ BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
 CONFIG_FILE = BASE_DIR / "config.json"
 
-DEFAULT_UPSTREAM = "https://console.openpxp.com"
+DEFAULT_UPSTREAM = "https://console.openp2p.cn"
 API_PREFIX = "/pxp/"
 PUSH_TIMEOUT = 40  # push rsp=1 时设备可能较慢
 MAX_BODY = 1 << 20  # 请求体上限 1MB，防大包打爆内存
