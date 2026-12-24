@@ -1406,10 +1406,34 @@ async function handleRequest(request) {
 
     if (pathname === "/api/captcha" && (method === "GET" || method === "POST")) {
       const theme = url.searchParams.get("theme") || request.headers.get("X-Panel-Theme") || "dark";
+      let reqBody = {};
+      if (method === "POST") {
+        try { reqBody = await request.json(); } catch {}
+      }
+      const mode = String(reqBody.mode || url.searchParams.get("mode") || "upstream").trim();
+      if (mode === "local") {
+        try {
+          return jsonRsp(await createCaptcha(env, request, theme));
+        } catch (err) {
+          return jsonRsp({ error: -1, detail: err.message }, err.status || 400);
+        }
+      }
+      const upResult = applyUpstream({ upstream: reqBody.upstream || url.searchParams.get("upstream") || "" }, session, env);
+      if (!upResult.ok) return jsonRsp({ error: -1, detail: upResult.reason }, 400);
       try {
-        return jsonRsp(await createCaptcha(env, request, theme));
-      } catch (err) {
-        return jsonRsp({ error: -1, detail: err.message }, err.status || 400);
+        const capRsp = await fetchWithTimeout(`${upResult.upstream}/api/v2/captcha`, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+        });
+        const capData = await capRsp.json().catch(() => null);
+        const cid = capData && (capData.id || capData.captchaId);
+        const img = capData && (capData.image || capData.svg);
+        if (!capRsp.ok || !cid || !img) {
+          return jsonRsp({ error: -1, detail: "获取官方验证码失败" }, 502);
+        }
+        return jsonRsp({ captcha_id: cid, captchaId: cid, image: img, svg: img, source: "upstream" });
+      } catch {
+        return jsonRsp({ error: -2, detail: "获取官方验证码失败，请稍后重试" }, 502);
       }
     }
 
@@ -1723,11 +1747,8 @@ async function handleRequest(request) {
         return jsonRsp({ error: -1, detail: "请求格式错误" }, 400);
       }
 
-      try {
-        await verifyCaptcha(env, request, body.captchaId || body.captcha_id, body.captcha || body.captcha_code);
-      } catch (err) {
-        return jsonRsp({ error: -1, detail: err.message }, err.status || 400);
-      }
+      const cid = String(body.captchaId || body.captcha_id || "").trim();
+      const ccode = String(body.captchaCode || body.captcha || body.captcha_code || "").trim();
 
       const ip = getClientIp(request);
       const attempts = await bumpRate(env, `login:${ip}`, 60);
@@ -1743,6 +1764,11 @@ async function handleRequest(request) {
       const activeUpstream = upResult.upstream;
 
       if (token) {
+        try {
+          await verifyCaptcha(env, request, cid, ccode);
+        } catch (err) {
+          return jsonRsp({ error: -1, detail: err.message }, err.status || 400);
+        }
         try {
           const profRsp = await fetchWithTimeout(`${activeUpstream}/api/v1/user/profile`, {
             method: "POST",
@@ -1772,17 +1798,30 @@ async function handleRequest(request) {
       }
 
       if (user && password) {
+        if (!cid || !ccode) {
+          return jsonRsp({ error: -1, detail: "请输入验证码", captchaFailed: true }, 400);
+        }
         try {
-          const loginRsp = await fetchWithTimeout(`${activeUpstream}/api/v1/user/login`, {
+          const loginRsp = await fetchWithTimeout(`${activeUpstream}/api/v2/user/login`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ user, password }),
+            body: JSON.stringify({ user, password, captchaId: cid, captchaCode: ccode }),
           });
-          const loginData = await loginRsp.json().catch(() => ({ error: -1 }));
+          const rawText = await loginRsp.text();
+          let loginData = {};
+          try {
+            loginData = JSON.parse(rawText);
+          } catch {
+            loginData = { error: loginRsp.status || -1, detail: rawText };
+          }
           if (loginData.error !== 0 || !loginData.token) {
             const fails = await bumpRate(env, `fail:${ip}`, 900);
             if (fails > 5) return jsonRsp({ error: 429, detail: "登录失败次数过多，请稍后再试" }, 429);
-            return jsonRsp({ error: loginData.error || -1, detail: loginData.detail || "用户名或密码错误" });
+            return jsonRsp({
+              error: loginData.error || -1,
+              detail: loginData.detail || loginData.message || "用户名、密码或验证码错误",
+              captchaFailed: true,
+            });
           }
 
           const loginUser = loginData.user || user;
