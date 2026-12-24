@@ -18,7 +18,7 @@ const state = {
   memApps: [],        // 当前查看成员的组网隧道明细
   profile: null,      // 含 installToken
   user: "",
-  upstream: "https://console.openpxp.com",
+  upstream: "https://console.openp2p.cn",
   accounts: [],       // 多账户列表（服务端 /api/state）
   passkeysSupported: true, // 服务端是否支持通行密钥（自托管模式为 false）
   memByNode: {},      // node -> MemApps[]（subtype=17 成员级组网隧道状态）
@@ -641,7 +641,7 @@ async function checkState() {
     if (!rsp.ok) return false;
     const st = await rsp.json();
     state.accounts = st.accounts || [];
-    state.upstream = st.upstream || "https://console.openpxp.com";
+    state.upstream = st.upstream || "https://console.openp2p.cn";
     state.hasCustomSecret = st.hasCustomSecret !== false;
     state.insecureSsl = Boolean(st.insecureSsl);
     state.passkeysSupported = st.passkeysSupported !== false;
